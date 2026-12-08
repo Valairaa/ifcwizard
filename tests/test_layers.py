@@ -9,6 +9,7 @@ from pathlib import Path
 import ifcopenshell
 import ifcopenshell.api.geometry
 import ifcopenshell.api.material
+import ifcopenshell.api.pset
 import ifcopenshell.guid
 import ifcopenshell.util.element
 import ifcopenshell.util.representation
@@ -120,21 +121,28 @@ def box_mesh(x0, y0, z0, x1, y1, z1):
     return corners, quads
 
 
-def reference_view_wall(model, wall):
-    """Give the wall two layers the reference-view way: plaster 100 mm + concrete 200 mm."""
+def reference_view_wall(model, wall, layers=(("Putz", 0.1), ("Beton", 0.2)), per_layer=True):
+    """Give the wall layers the reference-view way: a shape per layer (thickness in m).
+
+    ``per_layer``: each layer's thickness as a quantity named like it (else only
+    the wall's Width, as ArchiCAD writes it for a wall of one constituent).
+    """
     body = ifcopenshell.util.representation.get_representation(wall, "Model", "Body", "MODEL_VIEW")
     context = body.ContextOfItems
-    plaster, concrete = box_mesh(0, 0, 0, 6, 0.1, 3), box_mesh(0, 0.1, 0, 6, 0.3, 3)  # metres
+    boxes, y = [], 0.0
+    for _, thickness in layers:
+        boxes.append(box_mesh(0, y, 0, 6, y + thickness, 3))  # metres
+        y += thickness
     mesh = ifcopenshell.api.geometry.add_mesh_representation(
-        model, context=context, vertices=[plaster[0], concrete[0]], faces=[plaster[1], concrete[1]]
+        model, context=context, vertices=[b[0] for b in boxes], faces=[b[1] for b in boxes]
     )
     for item in mesh.Items:
         item.Closed = True
     ifcopenshell.api.geometry.unassign_representation(model, product=wall, representation=body)
     ifcopenshell.api.geometry.assign_representation(model, product=wall, representation=mesh)
     api = ifcopenshell.api.material
-    constituents = api.add_material_set(model, name="Wand 30", set_type="IfcMaterialConstituentSet")
-    for name, item in zip(("Putz", "Beton"), mesh.Items, strict=True):
+    constituents = api.add_material_set(model, name="Wand", set_type="IfcMaterialConstituentSet")
+    for (name, _), item in zip(layers, mesh.Items, strict=True):
         constituent = api.add_constituent(
             model, constituent_set=constituents, material=api.add_material(model, name)
         )
@@ -144,22 +152,26 @@ def reference_view_wall(model, wall):
     api.assign_material(
         model, products=[wall], type="IfcMaterialConstituentSet", material=constituents
     )
-    widths = [
-        model.createIfcPhysicalComplexQuantity(
-            name,
-            None,
-            [model.createIfcQuantityLength("Width", None, None, width)],
-            "layer",
-            None,
-            None,
-        )
-        for name, width in (("Putz", 100.0), ("Beton", 200.0))
-    ]
-    quantities = model.createIfcElementQuantity(
-        ifcopenshell.guid.new(), None, "Qto_WallBaseQuantities", None, None, widths
+    mm = [(name, thickness * 1000) for name, thickness in layers]  # the sample is in mm
+    if per_layer:
+        quantities = [
+            model.createIfcPhysicalComplexQuantity(
+                name,
+                None,
+                [model.createIfcQuantityLength("Width", None, None, w)],
+                "layer",
+                None,
+                None,
+            )
+            for name, w in mm
+        ]
+    else:
+        quantities = [model.createIfcQuantityLength("Width", None, None, sum(w for _, w in mm))]
+    element_quantity = model.createIfcElementQuantity(
+        ifcopenshell.guid.new(), None, "Qto_WallBaseQuantities", None, None, quantities
     )
     model.createIfcRelDefinesByProperties(
-        ifcopenshell.guid.new(), None, None, None, [wall], quantities
+        ifcopenshell.guid.new(), None, None, None, [wall], element_quantity
     )
 
 
@@ -202,3 +214,36 @@ def validation_errors(model):
 def test_a_model_without_layers_says_so():
     with pytest.raises(ValueError, match="No element has material layers"):
         SplitIntoLayers("s").run(ifcopenshell.file(schema="IFC4"))
+
+
+def test_an_element_of_one_material_is_one_layer(model):
+    """Most walls and slabs of an ArchiCAD export: one material, thickness in Qto Width."""
+    wall = by_name(model, "Wall East")
+    api = ifcopenshell.api.material
+    api.assign_material(model, products=[wall], material=api.add_material(model, "Beton"))
+    qto = ifcopenshell.api.pset.add_qto(model, product=wall, name="Qto_WallBaseQuantities")
+    # the sample: lengths in mm, volumes in m³
+    ifcopenshell.api.pset.edit_qto(model, qto=qto, properties={"Width": 250.0, "NetVolume": 4.5})
+    shape = wall.Representation
+
+    result = SplitIntoLayers("s").run(model)  # empty elements: found as well
+
+    assert result["table"] == [
+        {
+            "Element": "Wall East",
+            "GlobalId": wall.GlobalId,
+            "Layer": 1,
+            "Material": "Beton",
+            "Thickness": 0.25,
+            "Volume": 4.5,
+        }
+    ]
+    assert result["parts"] == result["skipped"] == []
+    assert wall.Representation == shape  # nothing to split: the wall stays as it is
+
+
+def test_one_constituent_is_as_thick_as_the_element(model):
+    wall = by_name(model, "Wall West")
+    reference_view_wall(model, wall, layers=(("Beton", 0.3),), per_layer=False)
+    result = SplitIntoLayers("s").run(model, [wall])
+    assert [(r["Material"], r["Thickness"]) for r in result["table"]] == [("Beton", 0.3)]

@@ -104,8 +104,10 @@ and no account needed. It runs locally in your browser.
   "Classify by Table" (Query | Code | Name rows, e.g. eBKP-H, from Excel)
 - **Layer model**: "Split into Layers" turns every layered wall, slab or
   roof into one part per material layer (IfcBuildingElementPart with its
-  material and shape, openings included), with a table of volumes per
-  material, e.g. for life cycle assessment or costs
+  material and shape, openings included), with a table of thickness and
+  volume per material, e.g. for life cycle assessment or costs. Elements of
+  one material count as one layer (thickness and volume from their base
+  quantities)
 - **Zone model from the space model**: "Zones from Spaces" groups spaces by
   a value (apartment, fire compartment, use, ...) into IfcZone groups and,
   from IFC4 on, IfcSpatialZone bodies with the space volumes melted into one

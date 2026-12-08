@@ -22,6 +22,10 @@ Two ways an IFC file describes layers:
   that shape (shared, not copied: fast in big models); the thickness comes
   from the element's quantities.
 
+An element of a single material (e.g. a concrete wall, most walls and slabs of
+an ArchiCAD export) is one layer: nothing to split, but the table lists it
+with the thickness and volume of its base quantities (Qto_...BaseQuantities).
+
 IfcOpenShell modules covered here: ``util.element.get_material``,
 ``api.material``, ``api.aggregate``.
 """
@@ -108,6 +112,68 @@ def constituent_layers(
         if bodies:
             layers.append((constituent, bodies[0]))
     return layers or None
+
+
+def _base_quantity(element: ifcopenshell.entity_instance, name: str) -> float | None:
+    """A value of the element's base quantities (Qto_...BaseQuantities), in model units."""
+    for rel in getattr(element, "IsDefinedBy", None) or []:
+        quantities = getattr(rel, "RelatingPropertyDefinition", None)
+        if quantities is None or not quantities.is_a("IfcElementQuantity"):
+            continue
+        if not (quantities.Name or "").startswith("Qto_"):
+            continue
+        for quantity in quantities.Quantities:
+            if quantity.Name == name and quantity.is_a("IfcPhysicalSimpleQuantity"):
+                return float(quantity[3])  # LengthValue, VolumeValue, ...
+    return None
+
+
+def single_layer(element: ifcopenshell.entity_instance) -> ifcopenshell.entity_instance | None:
+    """The material of a one-layer element: one material and a thickness (base quantity Width)."""
+    material = ifcopenshell.util.element.get_material(element, should_skip_usage=True)
+    if material is None or not material.is_a("IfcMaterial"):
+        return None
+    return material if (_base_quantity(element, "Width") or 0.0) > 0 else None
+
+
+def _layered(file: ifcopenshell.file) -> list[ifcopenshell.entity_instance]:
+    """All elements with layers: layer sets, constituents with shapes, or one material."""
+    found = [
+        e
+        for e in file.by_type("IfcElement")
+        if not e.is_a("IfcBuildingElementPart")
+        and (
+            layer_setup(e) is not None
+            or constituent_layers(e) is not None
+            or single_layer(e) is not None
+        )
+    ]
+    if not found:
+        raise ValueError(
+            "No element has material layers: the model has no material layer sets "
+            "(IfcMaterialLayerSet), no constituent sets with a shape per layer and "
+            "no elements of one material with a thickness (base quantity Width)"
+        )
+    return found
+
+
+def _single_row(
+    element: ifcopenshell.entity_instance,
+    material: ifcopenshell.entity_instance,
+    scale: float,
+    volume_scale: float,
+) -> dict[str, Any]:
+    """The table row of a one-layer element (thickness in m, volume in m³)."""
+    width = _base_quantity(element, "Width") or 0.0
+    volume = _base_quantity(element, "NetVolume") or _base_quantity(element, "GrossVolume")
+    return {
+        "Element": element.Name,
+        "GlobalId": element.GlobalId,
+        "Layer": 1,
+        "Material": material.Name,
+        "Thickness": round(width * scale, 6),
+        "Volume": round(volume * volume_scale, 6) if volume is not None else None,
+    }
 
 
 def _constituent_thicknesses(element: ifcopenshell.entity_instance) -> dict[str, float]:
@@ -235,6 +301,7 @@ class SplitIntoLayers(Node):
         "layer set) gets one part per layer, with the layer's material and its own "
         "shape, attached to the element. 'keep shape' off: the element keeps all "
         "its data but shows its shape only through the parts (no doubled geometry). "
+        "Elements of one material are one layer: listed in the table, not split. "
         "Empty 'elements' = all layered elements."
     )
     docs_url = "https://docs.ifcopenshell.org/autoapi/ifcopenshell/api/material/index.html"
@@ -260,20 +327,9 @@ class SplitIntoLayers(Node):
     def run(
         self, file: ifcopenshell.file, elements: Any = None, keep_shape: bool = False
     ) -> dict[str, Any]:
-        candidates = [e for e in _as_list(elements) if e is not None]
-        if not candidates:
-            candidates = [
-                e
-                for e in file.by_type("IfcElement")
-                if not e.is_a("IfcBuildingElementPart")
-                and (layer_setup(e) is not None or constituent_layers(e) is not None)
-            ]
-            if not candidates:
-                raise ValueError(
-                    "No element has material layers: the model has no material layer sets "
-                    "(IfcMaterialLayerSet) and no constituent sets with a shape per layer"
-                )
+        candidates = [e for e in _as_list(elements) if e is not None] or _layered(file)
         scale = ifcopenshell.util.unit.calculate_unit_scale(file)
+        volume_scale = ifcopenshell.util.unit.calculate_unit_scale(file, "VOLUMEUNIT")
         context = body_context(file)
         parts, rows, skipped = [], [], []
         by_material: dict[ifcopenshell.entity_instance, list[ifcopenshell.entity_instance]] = {}
@@ -289,6 +345,10 @@ class SplitIntoLayers(Node):
                 parts.extend(element_parts)
                 continue
             setup = layer_setup(element)
+            material = single_layer(element) if setup is None and from_aspects is None else None
+            if material is not None:  # one layer: nothing to split, only listed
+                rows.append(_single_row(element, material, scale, volume_scale))
+                continue
             local = _local_shape(element)
             if setup is None or local is None or not setup["layers"]:
                 skipped.append(element)
@@ -355,6 +415,9 @@ class SplitIntoLayers(Node):
         """
         parts = []
         thicknesses = _constituent_thicknesses(element)
+        if len(layers) == 1 and not thicknesses:  # one constituent: as thick as the element
+            width = _base_quantity(element, "Width")
+            thicknesses = {layers[0][0].Name: width} if width else {}
         for index, (constituent, shape) in enumerate(layers, start=1):
             material = constituent.Material
             material_name = material.Name if material else constituent.Name
